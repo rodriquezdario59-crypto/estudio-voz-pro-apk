@@ -1,0 +1,8 @@
+<resources>
+    <string name="app_name">Estudio Voz Pro</string>
+    <string name="retry">Reintentar</string>
+    <string name="network_error">No se pudo cargar el estudio. Comprueba tu conexión e inténtalo de nuevo.</string>
+    <string name="download_saved">Audio guardado: %1$s</string>
+    <string name="download_failed">No se pudo guardar el audio: %1$s</string>
+    <string name="storage_permission_required">Se necesita permiso de almacenamiento para guardar el audio.</string>
+</resources>
