@@ -3,13 +3,17 @@ package com.estudiovoz.pro
 import android.Manifest
 import android.app.DownloadManager
 import android.content.ContentValues
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 import android.util.Base64
 import android.view.Gravity
 import android.view.View
@@ -23,28 +27,36 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.net.URLDecoder
+import java.util.UUID
 
 class MainActivity : AppCompatActivity() {
     private lateinit var swipeRefresh: SwipeRefreshLayout
     private lateinit var webView: WebView
     private lateinit var progressBar: ProgressBar
     private lateinit var errorPanel: LinearLayout
+    private lateinit var voiceStorage: VoiceStorageManager
+
     private var filePathCallback: android.webkit.ValueCallback<Array<Uri>>? = null
     private var pendingAudio: PendingAudio? = null
+    private var lastPickedAudioUri: Uri? = null
 
     private val audioPickerLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -52,6 +64,9 @@ class MainActivity : AppCompatActivity() {
             filePathCallback = null
             if (callback != null) {
                 val uri = if (result.resultCode == RESULT_OK) result.data?.data else null
+                if (uri != null) {
+                    lastPickedAudioUri = uri
+                }
                 callback.onReceiveValue(uri?.let { arrayOf(it) })
             }
         }
@@ -66,9 +81,9 @@ class MainActivity : AppCompatActivity() {
                 showToast(getString(R.string.storage_permission_required))
             }
         }
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        voiceStorage = VoiceStorageManager(this)
 
         val root = FrameLayout(this)
         swipeRefresh = SwipeRefreshLayout(this)
@@ -108,6 +123,32 @@ class MainActivity : AppCompatActivity() {
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
         )
+
+        val voicesFab = Button(this).apply {
+            text = "Mis Voces"
+            textSize = 13f
+            isAllCaps = false
+            setTextColor(Color.WHITE)
+            setPadding(dp(14), dp(8), dp(14), dp(8))
+            elevation = dp(6).toFloat()
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#FF7C00"))
+                cornerRadius = dp(20).toFloat()
+            }
+            setOnClickListener { openVoicesDialog() }
+        }
+        root.addView(
+            voicesFab,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.END
+            ).apply {
+                topMargin = dp(12)
+                marginEnd = dp(12)
+            }
+        )
+
         setContentView(root)
 
         configureWebView()
@@ -131,6 +172,246 @@ class MainActivity : AppCompatActivity() {
             webView.loadUrl(STUDIO_URL)
         } else {
             webView.restoreState(savedInstanceState)
+        }
+    }
+
+    private fun openVoicesDialog() {
+        val voices = voiceStorage.getVoices()
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(12))
+        }
+
+        val saveCurrentBtn = Button(this).apply {
+            text = "+ Guardar voz actual"
+            isAllCaps = false
+            setOnClickListener {
+                promptSaveCurrentVoice()
+            }
+        }
+        container.addView(saveCurrentBtn)
+
+        if (voices.isEmpty()) {
+            container.addView(TextView(this).apply {
+                text = "Aún no tienes voces guardadas.\nSube una muestra en Clonar Voz y pulsa '+ Guardar voz actual'."
+                textSize = 14f
+                setPadding(0, dp(16), 0, dp(8))
+            })
+            AlertDialog.Builder(this)
+                .setTitle("Mis Voces Guardadas")
+                .setView(container)
+                .setNegativeButton("Cerrar", null)
+                .show()
+            return
+        }
+
+        val scrollView = ScrollView(this)
+        val listLayout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(10), 0, 0)
+        }
+
+        var dialogRef: AlertDialog? = null
+
+        voices.forEach { voice ->
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(8), 0, dp(8))
+            }
+
+            val infoLayout = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            infoLayout.addView(TextView(this).apply {
+                text = voice.name
+                textSize = 15f
+                setTextColor(Color.BLACK)
+            })
+            if (voice.transcript.isNotBlank()) {
+                infoLayout.addView(TextView(this).apply {
+                    text = voice.transcript.take(60) + if (voice.transcript.length > 60) "..." else ""
+                    textSize = 12f
+                    setTextColor(Color.DKGRAY)
+                })
+            }
+
+            val loadBtn = Button(this).apply {
+                text = "Cargar"
+                isAllCaps = false
+                setOnClickListener {
+                    dialogRef?.dismiss()
+                    injectSavedVoiceIntoWebView(voice)
+                }
+            }
+
+            val deleteBtn = Button(this).apply {
+                text = "X"
+                setOnClickListener {
+                    AlertDialog.Builder(this@MainActivity)
+                        .setTitle("Eliminar voz")
+                        .setMessage("¿Eliminar '${voice.name}'?")
+                        .setPositiveButton("Eliminar") { _, _ ->
+                            voiceStorage.deleteVoice(voice)
+                            dialogRef?.dismiss()
+                            openVoicesDialog()
+                        }
+                        .setNegativeButton("Cancelar", null)
+                        .show()
+                }
+            }
+
+            row.addView(infoLayout)
+            row.addView(loadBtn)
+            row.addView(deleteBtn)
+            listLayout.addView(row)
+        }
+
+        scrollView.addView(listLayout)
+        container.addView(scrollView)
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Mis Voces Guardadas (${voices.size})")
+            .setView(container)
+            .setNegativeButton("Cerrar", null)
+            .create()
+        dialogRef = dialog
+        dialog.show()
+    }
+    private fun promptSaveCurrentVoice() {
+        val audioUri = lastPickedAudioUri
+        if (audioUri == null) {
+            showToast("Primero sube una muestra de audio en la pestaña Clonar Voz.")
+            return
+        }
+
+        val nameInput = EditText(this).apply {
+            hint = "Ej. Voz Narrador, Kaiosama..."
+        }
+        val wrapper = FrameLayout(this).apply {
+            setPadding(dp(20), dp(10), dp(20), 0)
+            addView(nameInput)
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("Guardar voz clonada")
+            .setMessage("Escribe un nombre para identificar esta voz:")
+            .setView(wrapper)
+            .setPositiveButton("Guardar") { _, _ ->
+                val voiceName = nameInput.text.toString().trim()
+                if (voiceName.isEmpty()) {
+                    showToast("Debes escribir un nombre.")
+                    return@setPositiveButton
+                }
+                readTranscriptFromWebView { transcript ->
+                    try {
+                        voiceStorage.saveVoice(voiceName, audioUri, transcript)
+                        showToast("Voz '$voiceName' guardada correctamente.")
+                    } catch (e: Exception) {
+                        showToast("Error al guardar voz: ${e.localizedMessage ?: "error"}")
+                    }
+                }
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    private fun readTranscriptFromWebView(onResult: (String) -> Unit) {
+        val js = """
+            (function() {
+              var textareas = Array.from(document.querySelectorAll('textarea'));
+              for (var i = 0; i < textareas.length; i++) {
+                var ta = textareas[i];
+                var containerText = (ta.closest('label, .wrap, .block, div') ? ta.closest('label, .wrap, .block, div').innerText : '').toLowerCase();
+                if (containerText.includes('locutor') || containerText.includes('muestra') || containerText.includes('opcional')) {
+                  return ta.value || '';
+                }
+              }
+              var visible = textareas.filter(function(t) { return t.offsetParent !== null; });
+              return visible.length > 0 ? (visible[0].value || '') : '';
+            })();
+        """.trimIndent()
+
+        webView.evaluateJavascript(js) { raw ->
+            val decoded = try {
+                if (raw == null || raw == "null") "" else JSONObject("{\"v\":$raw}").getString("v")
+            } catch (_: Exception) {
+                raw?.trim('"').orEmpty()
+            }
+            onResult(decoded)
+        }
+    }
+
+    private fun injectSavedVoiceIntoWebView(voice: ClonedVoice) {
+        val base64Audio = voiceStorage.getAudioBase64(voice)
+        if (base64Audio == null) {
+            showToast("No se encontró el archivo de audio guardado.")
+            return
+        }
+
+        val js = """
+            (function() {
+              try {
+                var transcript = ${JSONObject.quote(voice.transcript)};
+                var textareas = Array.from(document.querySelectorAll('textarea'));
+                var targetTa = null;
+                for (var i = 0; i < textareas.length; i++) {
+                  var ta = textareas[i];
+                  var containerText = (ta.closest('label, .wrap, .block, div') ? ta.closest('label, .wrap, .block, div').innerText : '').toLowerCase();
+                  if (containerText.includes('locutor') || containerText.includes('muestra') || containerText.includes('opcional')) {
+                    targetTa = ta;
+                    break;
+                  }
+                }
+                if (!targetTa) {
+                  var visible = textareas.filter(function(t) { return t.offsetParent !== null; });
+                  if (visible.length > 0) targetTa = visible[0];
+                }
+                if (targetTa) {
+                  var nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
+                  nativeSetter.call(targetTa, transcript);
+                  targetTa.dispatchEvent(new Event('input', { bubbles: true }));
+                  targetTa.dispatchEvent(new Event('change', { bubbles: true }));
+                }
+
+                var b64 = ${JSONObject.quote(base64Audio)};
+                var mime = ${JSONObject.quote(voice.mimeType)};
+                var fileName = ${JSONObject.quote(voice.fileName)};
+                var byteChars = atob(b64);
+                var byteNumbers = new Array(byteChars.length);
+                for (var j = 0; j < byteChars.length; j++) {
+                  byteNumbers[j] = byteChars.charCodeAt(j);
+                }
+                var byteArray = new Uint8Array(byteNumbers);
+                var file = new File([byteArray], fileName, { type: mime });
+                var dt = new DataTransfer();
+                dt.items.add(file);
+
+                var fileInputs = Array.from(document.querySelectorAll('input[type="file"]'));
+                var audioInput = fileInputs.find(function(inp) {
+                  return (inp.accept || '').includes('audio') || inp.offsetParent !== null;
+                }) || fileInputs[0];
+
+                if (audioInput) {
+                  audioInput.files = dt.files;
+                  audioInput.dispatchEvent(new Event('change', { bubbles: true }));
+                  return 'OK';
+                }
+                return 'NO_INPUT';
+              } catch (e) {
+                return 'ERR:' + e.message;
+              }
+            })();
+        """.trimIndent()
+
+        webView.evaluateJavascript(js) { res ->
+            val clean = res?.trim('"').orEmpty()
+            when {
+                clean == "OK" -> showToast("Voz '${voice.name}' cargada.")
+                clean == "NO_INPUT" -> showToast("Abre la pestaña 'Clonar Voz' antes de cargar.")
+                else -> showToast("No se pudo cargar la voz ($clean).")
+            }
         }
     }
 
@@ -211,9 +492,9 @@ class MainActivity : AppCompatActivity() {
             when {
                 url.startsWith("blob:", ignoreCase = true) ||
                 url.startsWith("data:", ignoreCase = true) ->
-                downloadWebContent(url, contentDisposition, mimeType)
+                    downloadWebContent(url, contentDisposition, mimeType)
                 url.startsWith("http://", ignoreCase = true) ||
-                    url.startsWith("https://", ignoreCase = true) ->
+                url.startsWith("https://", ignoreCase = true) ->
                     enqueueDownload(url, userAgent, contentDisposition, mimeType)
             }
         })
@@ -477,6 +758,119 @@ class MainActivity : AppCompatActivity() {
         val fileName: String,
         val mimeType: String
     )
+
+    data class ClonedVoice(
+        val id: String,
+        val name: String,
+        val fileName: String,
+        val mimeType: String,
+        val transcript: String
+    )
+
+    class VoiceStorageManager(private val context: Context) {
+        private val voicesDir = File(context.filesDir, "voces_clonadas").apply {
+            if (!exists()) mkdirs()
+        }
+        private val metadataFile = File(voicesDir, "voces.json")
+
+        fun getVoices(): List<ClonedVoice> {
+            if (!metadataFile.exists()) return emptyList()
+            return try {
+                val array = JSONArray(metadataFile.readText())
+                val list = mutableListOf<ClonedVoice>()
+                for (i in 0 until array.length()) {
+                    val obj = array.getJSONObject(i)
+                    val fileName = obj.getString("fileName")
+                    if (File(voicesDir, fileName).exists()) {
+                        list.add(
+                            ClonedVoice(
+                                id = obj.getString("id"),
+                                name = obj.getString("name"),
+                                fileName = fileName,
+                                mimeType = obj.optString("mimeType", "audio/wav"),
+                                transcript = obj.optString("transcript", "")
+                            )
+                        )
+                    }
+                }
+                list
+            } catch (_: Exception) {
+                emptyList()
+            }
+        }
+
+        fun saveVoice(name: String, sourceUri: Uri, transcript: String): ClonedVoice {
+            val id = UUID.randomUUID().toString()
+            val mimeType = context.contentResolver.getType(sourceUri) ?: "audio/wav"
+            val originalName = resolveDisplayName(sourceUri)
+            val extension = originalName.substringAfterLast('.', "").ifBlank {
+                when {
+                    mimeType.contains("mpeg") || mimeType.contains("mp3") -> "mp3"
+                    mimeType.contains("ogg") -> "ogg"
+                    mimeType.contains("m4a") || mimeType.contains("mp4") -> "m4a"
+                    else -> "wav"
+                }
+            }
+            val storedFileName = "$id.$extension"
+            val destinationFile = File(voicesDir, storedFileName)
+
+            context.contentResolver.openInputStream(sourceUri)?.use { input ->
+                FileOutputStream(destinationFile).use { output ->
+                    input.copyTo(output)
+                }
+            } ?: throw IllegalStateException("No se pudo leer el archivo de audio")
+
+            val newVoice = ClonedVoice(
+                id = id,
+                name = name.trim(),
+                fileName = storedFileName,
+                mimeType = mimeType,
+                transcript = transcript.trim()
+            )
+            val updated = getVoices() + newVoice
+            saveMetadata(updated)
+            return newVoice
+        }
+
+        fun deleteVoice(voice: ClonedVoice) {
+            val file = File(voicesDir, voice.fileName)
+            if (file.exists()) file.delete()
+            val updated = getVoices().filterNot { it.id == voice.id }
+            saveMetadata(updated)
+        }
+
+        fun getAudioBase64(voice: ClonedVoice): String? {
+            val file = File(voicesDir, voice.fileName)
+            if (!file.exists()) return null
+            return Base64.encodeToString(file.readBytes(), Base64.NO_WRAP)
+        }
+
+        private fun saveMetadata(voices: List<ClonedVoice>) {
+            val array = JSONArray()
+            voices.forEach { voice ->
+                array.put(
+                    JSONObject().apply {
+                        put("id", voice.id)
+                        put("name", voice.name)
+                        put("fileName", voice.fileName)
+                        put("mimeType", voice.mimeType)
+                        put("transcript", voice.transcript)
+                    }
+                )
+            }
+            metadataFile.writeText(array.toString())
+        }
+
+        private fun resolveDisplayName(uri: Uri): String {
+            context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                val nameIndex = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (nameIndex >= 0 && cursor.moveToFirst()) {
+                    return cursor.getString(nameIndex) ?: "muestra.wav"
+                }
+            }
+            return uri.lastPathSegment ?: "muestra.wav"
+        }
+    }
 
     companion object {
         private const val STUDIO_URL = "https://sujok59-estudio-voz-china-pro.hf.space"
